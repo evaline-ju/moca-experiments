@@ -4,7 +4,8 @@ Run 2026-12-29 under [SPEC.md](SPEC.md) 1.1 with `run.sh` on a laptop, about 15 
 directories gave identical `results/`. Every number here is in `results/`: `score-main.json`, `verdict*.json`,
 `repro.json`, `corpus-report-h7200.json` and `db-checks.txt` are committed; the per-variant `score-<variant>.json`/
 `.txt` files regenerate with `run.sh`, and `results/SHA256SUMS` checks them (`shasum -a 256 -c SHA256SUMS`).
-`manifest.json` holds the git head and input and script hashes. Unless a row says otherwise: the full corpus (4,147 sessions, 50 users: 43 on Claude Code,
+`manifest.json` holds the input hashes and the script hashes, which identify the code that ran (its `git_head` is
+the commit E25 branched from). Unless a row says otherwise: the full corpus (4,147 sessions, 50 users: 43 on Claude Code,
 26 on Codex), rule B, H = 7200 s, E22's restart costs, the per-user cap by weights, one lease per MCP session (a
 session and its subagents). *Post hoc* rows are not part of §8's rule. Corrections made after two internal reviews
 are listed in SPEC §10, each with its kind and reason.

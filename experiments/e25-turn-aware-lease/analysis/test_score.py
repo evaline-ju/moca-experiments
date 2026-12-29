@@ -90,7 +90,6 @@ def test_bootstrap_re_picks_in_each_resample_and_is_seeded():
     per_unit = {("a", "claude", False): [m(10 * HOUR, wakes_within=1), m(50 * HOUR)],
                 ("b", "claude", False): [m(10 * HOUR, wakes_within=9), m(50 * HOUR)]}
     d = doc(pols, per_unit)
-    w = {"a": 1.0, "b": 1.0}
     boot = score.bootstrap(score.Users(d), [3.0], n=200, seed=1)
     # Only a resample of a alone fits 60 s in the budget: about a quarter of the draws.
     assert set(boot[3.0]) == {"fixed 60s", "fixed 300s"}

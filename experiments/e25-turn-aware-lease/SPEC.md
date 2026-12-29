@@ -189,7 +189,8 @@ score's `checks`):
 9. **Policies are named, not numbered.**
 
 **The decision rule for the default.** Fixed before the scored run, but after the corpus was explored (§7), so no
-outcome is predicted. On the scored run (rule B, H = 7200 s, E22's restart costs, the per-user cap by weights),
+outcome is predicted. That is why E25 has no sealed `predictions.json` (docs/CONVENTIONS.md): there is no prediction to
+seal, and this rule was approved on 2026-12-28 (the version line), before the scored run of 2026-12-29. On the scored run (rule B, H = 7200 s, E22's restart costs, the per-user cap by weights),
 recommend changing `lease`'s default idle timeout from 300 s to T only if all hold:
 
 1. T is the fixed timeout with least memory within 2 wakes per session-hour and 100 ms added wait per user gap;
