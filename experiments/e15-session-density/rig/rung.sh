@@ -18,6 +18,8 @@
 #          | pycache-l2 | squeeze-l2   (E17d: E17D=1, fresh-metal; sbx ship-300 ship-300-l2, and ship-300 ship-300-l2)
 #          | pycache-baked   (E20: E20=1, fresh-metal; pycache on the baked fixture's template and leaves)
 #          (E24: E24=1, fresh-metal; default and lowduty run e24-resident e24-sbx e24-lease control)
+#          | pin2700   (E24: E24=1, fresh-metal; cell A′: default's corpus and template, the library re-measured at the
+#            2.7 GHz pin; only while every cpufreq policy is pinned at 2700000 kHz, else refused)
 #
 # Environment (defaults are SPEC §10.2's):
 #   E15_WARMUP_S 600 (fresh-metal resident arms 1200; lib.sh e15_default_warmup)   E15_WINDOW_S 900   E15_SPREAD_S 60   E15_GRACE_S 300   E15_SEED 1
@@ -44,7 +46,8 @@
 #                      E24=1 is also a profile (lib.sh; E17B=1's lease plumbing at E24_MOCA_PIN, the -e24 binaries). Its
 #                      arms run e15-driver-e24 with --timeout-factor 1.5 --end-session-defer --end-session-rate 50 (SPEC
 #                      §3; params.json's e24_driver_flags records them as passed); e24-resident and e24-lease in lease
-#                      mode (idle 86400 s and 300 s), e24-resident with --lease-end-reset (SPEC §5). Each N > 1 rung
+#                      mode (idle 86400 s and 300 s), e24-resident with --lease-end-reset (SPEC §5), e24-lease with
+#                      --first-cut-unjudged (its cut first calls are first_cut, as resident's are). Each N > 1 rung
 #                      copies the N=1 baseline it is judged on into its directory as baseline.json, at its start.
 #                      The worker's start banner must carry the arm's lease settings (e24-resident: SPEC §5's; e24-lease:
 #                      main's defaults, lease_fpr_order=4 and the 30 s cache drop), or the driver is not started.
@@ -117,6 +120,26 @@ case " $E15_P_ARMS " in *" $ARM "*) ;; *)
   exit 2
   ;;
 esac
+# E24's pin2700 (points.sh E15_P_PIN_KHZ; experiments/e24-density-model/SPEC.md §6, revision 2026-12-22b): its rungs run
+# only while the clock is pinned there, i.e. inside chain.sh Ap's turbo.sh pin. Every cpufreq policy under E15_SYS
+# (default /sys) must have scaling_min_freq = scaling_max_freq = E15_P_PIN_KHZ, else refused (exit 2) before any host
+# change. Never read at any other point.
+if [ -n "${E15_P_PIN_KHZ:-}" ]; then
+  pin_bad=""
+  pin_n=0
+  for pol in "${E15_SYS:-/sys}"/devices/system/cpu/cpufreq/policy*; do
+    [ -d "$pol" ] || continue
+    pin_n=$((pin_n + 1))
+    pmin=$(cat "$pol/scaling_min_freq" 2>/dev/null || echo unreadable)
+    pmax=$(cat "$pol/scaling_max_freq" 2>/dev/null || echo unreadable)
+    [ "$pmin $pmax" = "$E15_P_PIN_KHZ $E15_P_PIN_KHZ" ] || pin_bad+=" ${pol##*/} $pmin-$pmax"
+  done
+  [ "$pin_n" -gt 0 ] || pin_bad=" no cpufreq policy under ${E15_SYS:-/sys}/devices/system/cpu/cpufreq"
+  [ -z "$pin_bad" ] || {
+    echo "rung.sh: POINT $POINT runs only with the clock pinned at $E15_P_PIN_KHZ kHz (every cpufreq policy's scaling_min_freq = scaling_max_freq; cell A′, chain.sh Ap's turbo.sh pin), got:$pin_bad" >&2
+    exit 2
+  }
+fi
 
 # E17b squeeze knob (points.sh squeeze): validated here, before any host change.
 SQUEEZE_MB=${E15_SQUEEZE_MEMMAX_MB:-}
@@ -226,6 +249,18 @@ fi
 # The control arm (null responder) is exempt at every N: it checks A2 and transport only.
 baseline_path=null
 baseline_src=none
+# E24 (E24=1; user decisions 2026-12-20, 2026-12-21): e24-resident's driver gets --lease-end-reset and e24-lease's
+# --first-cut-unjudged (lease_flag, below). A rung may keep a baseline measured with an older driver when the driver hash
+# is the only mismatch and E24's driver-equivalence.txt (lib.sh E24_DRIVER_EQUIV) lists the pair with this rung's arm
+# among the line's arms; the rung prints the acceptance and records it (params.json baseline_driver_equivalence). A
+# malformed line refuses the rung. With E24 unset the list is never read.
+e24_end_reset=0
+[ "${E24:-}" != 1 ] || [ "$ARM" != e24-resident ] || e24_end_reset=1
+e24_cut_unjudged=0
+[ "${E24:-}" != 1 ] || [ "$ARM" != e24-lease ] || e24_cut_unjudged=1
+e24_equiv_file=""
+[ "${E24:-}" != 1 ] || e24_equiv_file=${E24_DRIVER_EQUIV:?lib.sh sets it under E24=1}
+e24_equiv="" # "OLD NEW COMMIT" when the baseline was kept by an equivalence
 if [ "$ARM" = control ]; then
   baseline_src="none (control: A2 and transport only)"
 elif [ "${E20:-}" = 1 ] && [ "$N" != 1 ]; then
@@ -252,11 +287,44 @@ elif [ "$N" != 1 ]; then
   fi
   [ -f "$cand" ] || die "no N=1 baseline.json for $ARM matching point $POINT (run baseline.sh $POINT $ARM first)"
   stale=$(python3 -c '
-import json, sys
-cand, lib, drv, corpus, sig = sys.argv[1:6]
+import json, re, sys
+cand, lib, drv, corpus, sig, equiv_file, arm = sys.argv[1:8]
 d = json.load(open(cand))
+def listed(old, new):
+    # E24: the commit of the driver-equivalence.txt entry (OLD NEW COMMIT ARMS REASON; ARMS comma-separated) that lists
+    # this pair for the arm of this rung, or None; a malformed line is reported (printed, the rung refuses), never skipped.
+    try:
+        lines = open(equiv_file).read().splitlines()
+    except OSError:
+        return None
+    found = None
+    for i, line in enumerate(lines, 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        f = line.split(None, 4)
+        bad = None
+        if len(f) < 5:
+            bad = "%d fields, want <old sha256> <new sha256> <commit> <arms> <reason>" % len(f)
+        elif not all(re.fullmatch("[0-9a-f]{64}", h) for h in f[:2]):
+            bad = "the old and new driver hashes must be sha256 hex"
+        elif not all(re.fullmatch("e24-[a-z0-9-]+", a) for a in f[3].split(",")):
+            bad = "arms %r, want e24 arm names, comma-separated" % f[3]
+        if bad:
+            print("%s line %d is malformed: %s" % (equiv_file, i, bad))
+            sys.exit(0)
+        if found is None and (f[0], f[1]) == (old, new) and arm in f[3].split(","):
+            found = f[2]
+    return found
+equiv = None
 for k, want in (("library_sha256", lib), ("driver_bin_sha256", drv), ("corpus_sha256", corpus), ("point_sig", sig)):
     if want and d.get(k) != want:
+        if k == "driver_bin_sha256" and equiv_file:
+            c = listed(d.get(k), want)
+            if c:
+                equiv = "%s %s %s" % (d.get(k), want, c)
+                continue
+            print("%s %s, this rung has %s (not an equivalence listed in %s for %s)" % (k, d.get(k), want, equiv_file, arm))
+            sys.exit(0)
         print("%s %s, this rung has %s" % (k, d.get(k), want))
         sys.exit(0)
 for k in ("class_medians", "global_median_ms", "excess_p95_ms"):
@@ -265,7 +333,16 @@ for k in ("class_medians", "global_median_ms", "excess_p95_ms"):
         sys.exit(0)
 if d.get("n1_median_pace") is None:
     print("n1_median_pace missing or null \u2014 re-run baseline.sh")
-    sys.exit(0)' "$cand" "$lib_sha" "$drv_sha" "$want_corpus" "$want_sig")
+    sys.exit(0)
+if equiv:
+    print("=equiv " + equiv)' "$cand" "$lib_sha" "$drv_sha" "$want_corpus" "$want_sig" "$e24_equiv_file" "$ARM")
+  case "$stale" in "=equiv "*)
+    e24_equiv=${stale#=equiv }
+    stale=""
+    read -r eq_old eq_new eq_commit <<<"$e24_equiv"
+    printf 'rung.sh: baseline driver %s accepted as equivalent to %s (driver-equivalence.txt: %s)\n' "${eq_old:0:8}" "${eq_new:0:8}" "$eq_commit" >&2
+    ;;
+  esac
   [ -z "$stale" ] || die "stale N=1 baseline $cand: $stale; re-run baseline.sh $POINT $ARM"
   baseline_path=\"$cand\"
   baseline_src=$cand
@@ -595,14 +672,17 @@ if e17b_lease_arm "$ARM"; then
 fi
 # E24 (E24=1; SPEC §3, §5): every e24 arm's per-call timeout is max(planned + 120 s, 1.5 x planned), and its run-end
 # session ends are staggered (E16's --end-session-defer); e24-resident ends each session's VM by a LeaseControl reset
-# (--lease-end-reset), so its run-end resets are staggered too. control (the null responder, A2) keeps E15's flags.
+# (--lease-end-reset), so its run-end resets are staggered too; e24-lease's cut first calls are first_cut
+# (--first-cut-unjudged; task CUT2), as e24-resident's are with --lease-end-reset. control (the null responder, A2)
+# keeps E15's flags.
 # The run-end rate is passed, not left to the driver's default, so params.json records it from the same flags.
 e24_flag=()
-e24_rec=() # params.json's e24_driver_flags: lease_flag's --lease-end-reset and e24_flag, in the driver's argv order
+e24_rec=() # params.json's e24_driver_flags: lease_flag's E24 flags and e24_flag, in the driver's argv order
 if [ "${E24:-}" = 1 ]; then
   case "$ARM" in e24-resident | e24-sbx | e24-lease) e24_flag=(--timeout-factor 1.5 --end-session-defer --end-session-rate "${E15_END_SESSION_RATE:-50}") ;; esac
-  [ "$ARM" != e24-resident ] || lease_flag+=(--lease-end-reset)
-  for f in "${lease_flag[@]}"; do [ "$f" != --lease-end-reset ] || e24_rec+=("$f"); done
+  [ "$e24_end_reset" != 1 ] || lease_flag+=(--lease-end-reset)
+  [ "$e24_cut_unjudged" != 1 ] || lease_flag+=(--first-cut-unjudged)
+  for f in "${lease_flag[@]}"; do case "$f" in --lease-end-reset | --first-cut-unjudged) e24_rec+=("$f") ;; esac; done
   e24_rec+=("${e24_flag[@]}")
 fi
 # E17b (E17B-R22): every E17b rung (ship-* and sbx) records py_shmem's stdout, the guest's Shmem in kB, for
@@ -770,7 +850,7 @@ if [ "${E20:-}" = 1 ]; then
   e20_leaf=$(worker_snapimg)
 fi
 E15_LEASE_BANNER=$(grep -m1 'microvm-worker: relay=' "$DIR/worker.log" 2>/dev/null || true) E15_LEASE_CACHE_DROP=$lease_cache_drop \
-  E24_DRIVER_FLAGS="${e24_rec[*]}" python3 - "$DIR" <<PY
+  E24_DRIVER_FLAGS="${e24_rec[*]}" E24_BASELINE_EQUIV=$e24_equiv python3 - "$DIR" <<PY
 import hashlib, json, os, sys
 d = sys.argv[1]
 def sha(p):
@@ -791,7 +871,7 @@ def e24_settings(flags):
     val = lambda k, conv: conv(flags[flags.index(k) + 1]) if k in flags else None
     return {"e24_driver_flags": flags, "timeout_factor": val("--timeout-factor", float),
             "end_session_defer": "--end-session-defer" in flags, "end_session_rate": val("--end-session-rate", int),
-            "lease_end_reset": "--lease-end-reset" in flags}
+            "lease_end_reset": "--lease-end-reset" in flags, "first_cut_unjudged": "--first-cut-unjudged" in flags}
 pre = set()
 ws = "$E15_WORKSPACES"
 run = "$RUN_ID"
@@ -877,6 +957,9 @@ p = {
     # passed is false or null
     **(e24_settings(os.environ.get("E24_DRIVER_FLAGS", "").split())
        if "${E24:-}" == "1" and arm.startswith("e24-") else {}),
+    # E24 (E24=1): the N=1 baseline was measured with an older driver kept by driver-equivalence.txt (the stale check)
+    **({"baseline_driver_equivalence": dict(zip(("baseline", "rung", "commit"), os.environ["E24_BASELINE_EQUIV"].split()))}
+       if os.environ.get("E24_BASELINE_EQUIV") else {}),
     # E17c (E17C=1, ship-* arms; ruling R-a): the banner's lease_cache_drop= value as printed (the rung checked it).
     **({"lease_cache_drop": os.environ.get("E15_LEASE_CACHE_DROP")} if "$lease_cache_drop_rec" == "1" else {}),
     **({"snapshot_image": "$(worker_snapimg)", "guest_ram_mb": int("$(worker_guest_ram_mb)")} if "${E17B:-}" == "1" else {}),

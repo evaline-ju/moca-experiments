@@ -38,9 +38,19 @@ RUNGS = [
     ("C", "lowduty", "e24-sbx", 3072, "", True, None, 36.0, 0.70, 0.84, 110.0, 1.18, 0.15, 0.015, 0, 1.06),
     ("C", "lowduty", "e24-lease", 1024, "", True, None, 12.0, 0.25, 0.35, 80.0, 1.08, 0.40, 0.015, 2, 1.03),
     ("C", "lowduty", "e24-lease", 1280, "", False, "cpu", 25.0, 0.81, 0.90, 40.0, 1.27, 0.33, 0.015, 7, 1.08),
+    # cell A′ (the clock pinned at 2.7 GHz): its own point pin2700 (the library re-measured at the pin), tag prefix p
+    ("Ap", "pin2700", "e24-resident", 256, "p", True, None, 33.0, 0.66, 0.80, 338.0, 1.08, 0.92, 0.095, 0, 1.03),
+    ("Ap", "pin2700", "e24-resident", 320, "p", True, None, 41.0, 0.82, 0.92, 334.0, 1.18, 0.91, 0.095, 0, 1.06),
+    ("Ap", "pin2700", "e24-resident", 384, "p", False, "cpu", 49.0, 0.97, 0.99, 330.0, 1.34, 0.90, 0.095, 0, 1.15),
+    ("Ap", "pin2700", "e24-sbx", 128, "p", True, None, 18.0, 0.36, 0.50, 354.0, 1.09, 0.95, 0.094, 0, 1.09),
+    ("Ap", "pin2700", "e24-sbx", 192, "p", True, None, 26.0, 0.52, 0.66, 351.0, 1.21, 0.93, 0.095, 0, 1.18),
+    ("Ap", "pin2700", "e24-sbx", 256, "p", False, "none", 31.0, 0.62, 0.75, 348.0, 1.29, 0.92, 0.095, 0, 1.26),
+    ("Ap", "pin2700", "e24-lease", 256, "p", True, None, 34.0, 0.68, 0.82, 320.0, 1.10, 0.92, 0.095, 1, 1.04),
+    ("Ap", "pin2700", "e24-lease", 320, "p", False, "cpu", 47.0, 0.95, 0.99, 312.0, 1.30, 0.91, 0.095, 2, 1.12),
 ]
 START = {("A", "e24-resident"): 128, ("A", "e24-sbx"): 128, ("A", "e24-lease"): 896, ("B", "e24-resident"): 128,
-         ("C", "e24-resident"): 512, ("C", "e24-sbx"): 2560, ("C", "e24-lease"): 1024}
+         ("C", "e24-resident"): 512, ("C", "e24-sbx"): 2560, ("C", "e24-lease"): 1024,
+         ("Ap", "e24-resident"): 256, ("Ap", "e24-sbx"): 128, ("Ap", "e24-lease"): 256}
 
 
 def stamp(t):
@@ -81,13 +91,16 @@ def exec_line(t, vm, key, start_t):
             % (key, vm, int((T0 + start_t) * 1000)))
 
 
-def samples(cpu, lo, hi, avail_gib, vm_mem, ends, evictions):
+def samples(cpu, lo, hi, avail_gib, vm_mem, ends, evictions, in_flight=None):
+    """in_flight: the worker's /stats inFlight (e24-sbx's in-Exec count, SPEC §11), written only when given."""
     rows = []
     for i, t in enumerate((50.0, 100.0, 150.0, 200.0, 260.0)):
+        worker = {"leaseEnds": {"reset": ends * i // 4}, "budgetEvictions": evictions * i // 4}
+        if in_flight is not None:
+            worker["inFlight"] = in_flight
         rows.append({"t": t, "ts": T0 + t, "host_cpu_busy_pct": cpu, "core_occ_lo": lo, "core_occ_hi": hi,
                      "psi_cpu_some_avg10": 0.1, "mem_available_kb": int(avail_gib * 1048576),
-                     "vm_mem": vm_mem,
-                     "worker": {"leaseEnds": {"reset": ends * i // 4}, "budgetEvictions": evictions * i // 4}})
+                     "vm_mem": vm_mem, "worker": worker})
     return rows
 
 
@@ -105,13 +118,17 @@ def rung(point, arm, n, tag, holds, lab, cpu, lo, hi, avail, tail, dts, duty, ev
     name = "N%d%s" % (n, "-" + tag if tag else "")
     d = os.path.join(OUT, "runs", point, arm, name)
     os.makedirs(d, exist_ok=True)
-    jdump({"n": n, "arm": arm, "point": point, "warmup_s": WARMUP, "window_s": WINDOW, "floor_mb": 1536}, d,
-          "params.json")
+    jdump({"n": n, "arm": arm, "point": point, "warmup_s": WARMUP, "window_s": WINDOW, "floor_mb": 1536,
+           "baseline_path": "/srv/e15/runs/%s/%s/N1/baseline.json" % (point, arm)}, d, "params.json")
+    # rung.sh's copy of the N = 1 baseline the rung was judged on (E24=1), which rule.py's slowdown reads (the
+    # robustness reading, SPEC §11): no added latency at N = 1, so a call's slowdown is observed ÷ planned
+    jdump({"global_median_ms": 0.0, "class_medians": {}}, d, "baseline.json")
     jdump({"n": n, "replayed_duty": {"median": duty, "mean": duty, "sessions": n}, "distinct_trace_share": dts,
            "refusals_by_reason": {}}, d, "record.json")
     ends = 0 if arm == "e24-sbx" else n // 8
     vm_mem = {"pool-0": 150 * MiB, "pool-1": 150 * MiB, "pool-2": 40 * MiB}  # two session VMs, one standby
-    jlines(samples(cpu, lo, hi, avail, vm_mem, ends, evictions), d, "samples.jsonl")
+    jlines(samples(cpu, lo, hi, avail, vm_mem, ends, evictions, 2 if arm == "e24-sbx" else None), d,
+           "samples.jsonl")
     jlines(calls(slow), d, "calls.jsonl")
     ev = [restore(-30, "vm-1"), restore(-30, "vm-2"), restore(-30, "vm-3")]
     if arm == "e24-sbx":
@@ -119,8 +136,11 @@ def rung(point, arm, n, tag, holds, lab, cpu, lo, hi, avail, tail, dts, duty, ev
     else:
         ev += [lease_start(-25, "vm-1", "k1"), lease_start(-25, "vm-2", "k2")]
     log(ev, d, "worker.log")
+    # rule.py's per-rule results: conditions 1-3 and 5 pass (the robustness reading reads them), condition 4 by tail
     rule = {"worst_tail_p95": tail, "holds": holds,
-            "e15_condition4": {"p95_excess_ms": 300.0 + 100 * tail, "limit_ms": 379.0, "pass": tail < 1.1}}
+            "e15_condition4": {"p95_excess_ms": 300.0 + 100 * tail, "limit_ms": 379.0, "pass": tail < 1.1},
+            "rules": {"no_failures": True, "no_refusals": True, "pace": True, "tail_slowdown": tail <= 1.25,
+                      "short_added": True}}
     verdict = {"holds": holds, "rule": rule, "rig_error": None,
                "label": None if holds else {"label": lab, "evidence": {"host_cpu_mean": cpu}},
                "guard": {"ok": True, "lease_ends": {"reset": ends}, "budget_evictions_delta": evictions,
@@ -146,14 +166,16 @@ def mem_rung():
          lease_start(-29, "vm-3", "k3")], d, "worker.log")
 
 
-def swap_rung():
-    """runs/lowduty/e24-sbx/N1-swap: two restores in the same second logged in swapped order (E17B-R53). The allocator
+def swap_rung(arm):
+    """runs/lowduty/<arm>/N1-swap: two restores in the same second logged in swapped order (E17B-R53). The allocator
     gave vm-2 the freed pool-0 and vm-3 a new pool-1, but vm-3's restore line comes first. vm-3 serves one Exec and is
     destroyed at +130 s; the standby vm-2 lives on, so after +130 s pool-0 is sampled with, per the unswapped replay,
-    no live VM. Window [100, 125]: the session VM (vm-3) holds 100 MiB, the standby (vm-2) 50 MiB."""
-    d = os.path.join(OUT, "runs", "lowduty", "e24-sbx", "N1-swap")
+    no live VM. Window [100, 125]: the session VM (vm-3) holds 100 MiB, the standby (vm-2) 50 MiB. Written for
+    e24-lease, whose E17 replay reorders the two, and for e24-sbx, whose E16 replay does not (F3): there the two samples
+    after +130 s stay unattributed and the mapping is not valid."""
+    d = os.path.join(OUT, "runs", "lowduty", arm, "N1-swap")
     os.makedirs(d, exist_ok=True)
-    jdump({"n": 1, "arm": "e24-sbx", "point": "lowduty", "warmup_s": 100, "window_s": 25}, d, "params.json")
+    jdump({"n": 1, "arm": arm, "point": "lowduty", "warmup_s": 100, "window_s": 25}, d, "params.json")
     both = {"pool-0": 50 * MiB, "pool-1": 100 * MiB}
     jlines([{"t": 100.0, "ts": T0 + 100, "vm_mem": both}, {"t": 120.0, "ts": T0 + 120, "vm_mem": both},
             {"t": 150.0, "ts": T0 + 150, "vm_mem": {"pool-0": 50 * MiB}},
@@ -162,14 +184,48 @@ def swap_rung():
          exec_line(130, "vm-3", "k3", 90), (130, "destroy phases id=vm-3 kill_us=1")], d, "worker.log")
 
 
+FREQ_PROBES = {"build": 20000, "test": 30000}  # the turbo-off calibration's class probes: class, long call planned ms
+FREQ_JUDGED = ".prev-20261225T093420Z"  # the rename of the probes the noturbo rungs were judged against
+FREQ_BASE_KHZ = 2400000
+
+
+def freq_probes():
+    """The turbo-off N = 1 class probes, as later calibrations leave them: the ones the noturbo rungs' baseline was
+    built from, renamed N1-probe-<class>.prev-20261225T093420Z (rung.sh moved them aside), between an older and a newer
+    renamed calibration and under a live one with the plain name, none of which matches the baseline. Each probe: 4
+    calls planned 1 s with no added latency (the class median, 0 ms, as the baseline has it) and one long call at 1.5 x
+    (N = 1 median 1.5 over the two long calls); the others' long call at 1.0 x, 1.2 x and 1.3 x."""
+    def probe(cls, name, short_obs, slow):
+        d = os.path.join(OUT, "runs", "default", "e24-resident", name)
+        p = FREQ_PROBES[cls]
+        jlines([{"class": cls, "planned_dur_ms": 1000, "tail_ms": 0, "observed_ms": short_obs, "status": "ok",
+                 "in_window": True} for _ in range(4)] +
+               [{"class": cls, "planned_dur_ms": p, "tail_ms": 0, "observed_ms": p * slow, "status": "ok",
+                 "in_window": True}], d, "calls.jsonl")
+    for cls in FREQ_PROBES:
+        base = "N1-probe-" + cls
+        probe(cls, base + FREQ_JUDGED, 1000, 1.5)
+        probe(cls, base + ".prev-20261220T172204Z", 1000 - 20, 1.3)  # an older calibration: median -20 ms
+        probe(cls, base + ".prev-20261226T080000Z", 1000 + 30, 1.2)  # a newer one, moved aside too: +30 ms
+        probe(cls, base, 1000 + 50, 1.0)  # the live calibration, turbo on: +50 ms
+
+
 def freq_rung(n, slow):
     d = os.path.join(OUT, "runs", "default", "e24-resident", "N%d-noturbo" % n)
     os.makedirs(d, exist_ok=True)
     # baseline_path is the rig's live N = 1 path, as rung.sh records it: absent off the rig (and overwritten there by
-    # later calibrations). The rung dir's baseline.json is rung.sh's copy of the one it was judged on (E24=1).
+    # later calibrations). The rung dir's baseline.json is rung.sh's copy of the one it was judged on (E24=1); its
+    # probe_runs name the class probes by their rig path, which later calibrations reused (freq_probes).
     jdump({"n": n, "arm": "e24-resident", "point": "default", "warmup_s": WARMUP, "window_s": WINDOW,
            "baseline_path": "/srv/e15/runs/default/e24-resident/N1/baseline.json"}, d, "params.json")
-    jdump({"global_median_ms": 0.0, "class_medians": {"build": 0.0, "wait": 0.0}}, d, "baseline.json")
+    jdump({"global_median_ms": 0.0, "class_medians": {"build": 0.0, "test": 0.0, "wait": 0.0},
+           "probe_runs": [{"dir": "/srv/e15/runs/default/e24-resident/N1-probe-%s" % c, "ok": 5, "calls": 5}
+                          for c in FREQ_PROBES]}, d, "baseline.json")
+    # the busy clock: the window is [T0 + 100, T0 + 200] (origin T0); the rows at 100 and 140 are inside, the one at
+    # 40 (warm-up) and the one ending past 200 are not
+    jlines([{"t": 50.0, "ts": T0 + 50}], d, "samples.jsonl")
+    jlines([{"t0": int(T0) + t0, "secs": 60, "aperf_mperf": am}
+            for t0, am in ((40, 0.5), (100, 0.99), (140, 1.0), (160, 0.5))], d, "perf.jsonl")
     rows = [{"class": c, "planned_dur_ms": p, "tail_ms": 0, "observed_ms": p * s, "status": "ok", "in_window": True}
             for c, p, s in (("build", 20000, slow), ("test", 30000, slow), ("vcs", 15000, slow),
                             ("wait", 20000, 2.0),  # no CPU: not counted
@@ -199,19 +255,26 @@ def main():
                                      "grace_rerun": False, "first_dir": None}]} for r in rows]},
               OUT, "chain", "%s-%s-seeds.json" % (stage, arm))
     mem_rung()
-    swap_rung()
+    swap_rung("e24-sbx")
+    swap_rung("e24-lease")
     freq_rung(160, 1.005)
     freq_rung(256, 1.05)
+    freq_probes()
+    # A′'s clock check record (rig/infolib.py clock), where the report reads cpu0's base_frequency
+    jdump({"base_khz": FREQ_BASE_KHZ, "clock_mhz": 2699.0, "pin_mhz": 2700.0}, OUT, "chain", "Ap-e24-resident",
+          "N256-s1.clock.json")
     rng = lambda lo, hi, lab: {"range": [lo, hi], "label": lab}  # noqa: E731
-    jdump({"sealed": True, "capped_sealed": True,
+    jdump({"sealed": True, "capped_sealed": True, "ap_sealed": True,
            "cells": {"A": {"e24-resident": rng(256, 320, "cpu"), "e24-sbx": rng(128, 192, "cpu"),
                            "e24-lease": rng(896, 1024, "cpu")},
                      "B": {"e24-resident": rng(128, 192, "cpu")},
                      "C": {"e24-resident": rng(512, 768, "memory_host"), "e24-sbx": rng(2048, 2560, "cpu"),
-                           "e24-lease": rng(1024, 1280, "cpu")}},
+                           "e24-lease": rng(1024, 1280, "cpu")},
+                     "Ap": {"e24-resident": rng(320, 384, "cpu"), "e24-sbx": rng(256, 320, "none"),
+                            "e24-lease": rng(384, 448, "cpu")}},
            "freq": {"n160_max": 1.01, "n256_max": 1.03},
            "claims": {"c_resident_memory": True, "c_others_plus2": True, "b_within_one_of_a": True,
-                      "a_all_cpu": True},
+                      "a_resident_lease_cpu": True},
            "model": {"cells": {"A": {"e24-resident": rng(128, 192, "cpu"), "e24-sbx": rng(448, 512, "cpu"),
                                      "e24-lease": rng(1024, 1024, "cpu")},
                                "C": {"e24-resident": rng(1024, 1280, "memory_host"),

@@ -9,7 +9,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import check_predictions as C  # noqa: E402
 
-PRED = os.path.join(HERE, "..", "predictions.json")
+PRED = os.path.join(HERE, "testdata", "predictions-template.json")  # the null template as first committed (R13)
 
 
 def valid():
@@ -29,7 +29,7 @@ def valid():
     return {"sealed": False, "capped_sealed": False, "cells": cells,
             "freq": {"n160_max": 1.01, "n256_max": 1.03},
             "claims": {"c_resident_memory": True, "c_others_plus2": True, "b_within_one_of_a": True,
-                       "a_all_cpu": True},
+                       "a_resident_lease_cpu": True},
             "model": model}
 
 
@@ -81,8 +81,8 @@ def test_requires_section10_claims():
         del p["claims"][key]
         assert any("claims.%s" % key in e for e in C.check_predictions(p, C.LADDERS)), key
     p = valid()
-    p["claims"]["a_all_cpu"] = "yes"
-    assert any("claims.a_all_cpu" in e for e in C.check_predictions(p, C.LADDERS))
+    p["claims"]["a_resident_lease_cpu"] = "yes"
+    assert any("claims.a_resident_lease_cpu" in e for e in C.check_predictions(p, C.LADDERS))
     for key in ("n160_max", "n256_max"):
         p = valid()
         del p["freq"][key]
@@ -118,7 +118,7 @@ def test_model_set_validated():
     assert any("model" in e for e in C.check_predictions(p, C.LADDERS))
 
 
-def test_committed_template_is_rejected_and_keeps_the_chain_keys():
+def test_template_is_rejected_and_keeps_the_chain_keys():
     with open(PRED) as f:
         p = json.load(f)
     assert p["sealed"] is False and p["capped_sealed"] is False
@@ -129,7 +129,8 @@ def test_committed_template_is_rejected_and_keeps_the_chain_keys():
     errs = C.check_predictions(p, C.LADDERS, capped=True)
     assert any("cells.C.e24-sbx.range" in e for e in errs) and any("model.crossover_duty" in e for e in errs)
     assert set(p["cells"]) == {"A", "B", "C"} and set(p["model"]["cells"]) == {"A", "C"}
-    for cell, arms in C.CELL_ARMS.items():
+    for cell in ("A", "B", "C"):  # the template predates cell A′ (SPEC §6, added 2026-12-20)
+        arms = C.CELL_ARMS[cell]
         assert set(p["cells"][cell]) == set(arms)
         for arm in arms:
             assert p["cells"][cell][arm] == {"range": None, "label": None}
@@ -163,7 +164,7 @@ def test_first_seal_still_needs_cell_a_freq_and_claims():
     for edit, word in ((lambda p: p["cells"]["A"]["e24-sbx"].update(range=None), "cells.A.e24-sbx.range"),
                        (lambda p: p["model"]["cells"]["A"]["e24-lease"].update(label=None), "model.cells.A.e24-lease"),
                        (lambda p: p["freq"].pop("n160_max"), "freq.n160_max"),
-                       (lambda p: p["claims"].pop("a_all_cpu"), "claims.a_all_cpu")):
+                       (lambda p: p["claims"].pop("a_resident_lease_cpu"), "claims.a_resident_lease_cpu")):
         p = first_seal()
         edit(p)
         assert any(word in e for e in C.check_predictions(p, C.LADDERS)), word
@@ -213,3 +214,97 @@ def test_cli_exit_codes(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     r = subprocess.run([py, os.path.join(HERE, "check_predictions.py"), PRED], capture_output=True, text=True)
     assert r.returncode == 1 and "cells.A.e24-resident.range" in r.stdout
+
+
+COMMITTED = os.path.join(HERE, "..", "predictions.json")
+
+
+def ap_cells():
+    return {"e24-resident": {"range": [512, 576], "label": "cpu"}, "e24-sbx": {"range": [320, 384], "label": "none"},
+            "e24-lease": {"range": [448, 512], "label": "cpu"}}
+
+
+def test_committed_predictions_are_valid_with_cell_ap_sealed():
+    """The committed file: cell A and freq sealed, cell A′ sealed (2026-12-23, ap_sealed) with every arm's range and
+    label set; valid with and without --ap. The model has no A′ set."""
+    with open(COMMITTED) as f:
+        p = json.load(f)
+    assert p["sealed"] is True and p["ap_sealed"] is True
+    assert C.check_predictions(p) == [] and C.check_predictions(p, ap=True) == []
+    assert sorted(p["cells"]["Ap"]) == sorted(C.ARMS3)
+    assert all(p["cells"]["Ap"][a]["range"] and p["cells"]["Ap"][a]["label"] for a in C.ARMS3)
+    assert "Ap" not in p["model"]["cells"]
+
+
+def test_cell_ap_is_deferred_until_ap_sealed_or_ap():
+    p = first_seal()
+    assert "Ap" not in p["cells"] and C.check_predictions(p) == []  # absent: as before A′
+    p["cells"]["Ap"] = {a: {"range": None, "label": None} for a in C.ARMS3}
+    p["ap_sealed"] = False
+    assert C.check_predictions(p) == []
+    assert any("cells.Ap.e24-sbx.range" in e for e in C.check_predictions(p, ap=True))
+    p["ap_sealed"] = True
+    errs = C.check_predictions(p)
+    assert any("cells.Ap.e24-resident.range" in e for e in errs) and any("cells.Ap.e24-lease.label" in e for e in errs)
+    del p["cells"]["Ap"]
+    assert any("cells.Ap is missing" in e for e in C.check_predictions(p))
+    p["cells"]["Ap"] = ap_cells()
+    assert C.check_predictions(p) == []
+    p["ap_sealed"] = "yes"
+    assert any("ap_sealed must be true or false" in e for e in C.check_predictions(p))
+
+
+def test_cell_ap_validated_as_a_hand_written_cell():
+    """Cell A′ runs cell A's ladder and arms; its labels are §4.2's (memory_budget for e24-lease only)."""
+    for edit, word in ((lambda a: a["e24-sbx"].update(range=[320, 352]), "cells.Ap.e24-sbx.range"),
+                       (lambda a: a["e24-resident"].update(range=[1280, 1536]), "cells.Ap.e24-resident.range"),
+                       (lambda a: a["e24-lease"].update(label="disk"), "cells.Ap.e24-lease.label"),
+                       (lambda a: a["e24-sbx"].update(label="memory_budget"), "cells.Ap.e24-sbx.label"),
+                       (lambda a: a["e24-sbx"].update(label=None), "cells.Ap.e24-sbx.label"),
+                       (lambda a: a.update({"control": {"range": [128, 192], "label": "cpu"}}), "cells.Ap.control")):
+        p = first_seal()
+        p["ap_sealed"] = True
+        p["cells"]["Ap"] = ap_cells()
+        edit(p["cells"]["Ap"])
+        assert any(word in e for e in C.check_predictions(p)), word
+    p = first_seal()
+    p["cells"]["Ap"] = ap_cells()
+    p["cells"]["Ap"]["e24-lease"]["range"] = [448, 400]  # filled in before ap_sealed: checked as usual
+    assert any("cells.Ap.e24-lease.range" in e for e in C.check_predictions(p))
+
+
+def test_model_has_no_cell_ap():
+    """SPEC §10.1: no resource-model set is generated for A′; the model's cell A is scored against it instead."""
+    for ap_sealed in (False, True):
+        p = first_seal()
+        p["ap_sealed"] = ap_sealed
+        p["cells"]["Ap"] = ap_cells()
+        p["model"]["cells"]["Ap"] = copy.deepcopy(p["model"]["cells"]["A"])
+        errs = C.check_predictions(p)
+        assert any(e.startswith("model.cells.Ap: ") for e in errs), errs
+        p["model"]["cells"]["Ap"] = None  # a null key is an error too: the model has no A′ set
+        assert any(e.startswith("model.cells.Ap: ") for e in C.check_predictions(p, ap=True))
+
+
+def test_ap_leaves_the_other_seals_unchanged():
+    p = first_seal()
+    p["ap_sealed"] = True
+    p["cells"]["Ap"] = ap_cells()
+    assert C.check_predictions(p) == []  # B, C and the crossover still deferred to capped_sealed
+    assert any("cells.B.e24-resident" in e for e in C.check_predictions(p, capped=True))
+    p["cells"]["A"]["e24-sbx"]["range"] = None
+    assert any("cells.A.e24-sbx.range" in e for e in C.check_predictions(p))
+
+
+def test_cli_ap_flag(tmp_path):
+    f = tmp_path / "p.json"
+    p = first_seal()
+    p["cells"]["Ap"] = {a: {"range": None, "label": None} for a in C.ARMS3}
+    f.write_text(json.dumps(p))
+    script = os.path.join(HERE, "check_predictions.py")
+    r = subprocess.run([sys.executable, script, str(f)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    r = subprocess.run([sys.executable, script, "--ap", str(f)], capture_output=True, text=True)
+    assert r.returncode == 1 and "cells.Ap.e24-resident.range" in r.stdout
+    r = subprocess.run([sys.executable, script], capture_output=True, text=True)  # the committed file
+    assert r.returncode == 0, r.stdout + r.stderr
